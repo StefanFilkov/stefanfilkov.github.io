@@ -1,0 +1,44 @@
+name: discord-photo
+# Newest image posted in the Discord channel becomes the photo on the site.
+# ponytail: polls every 15 min instead of running a bot; move to a gateway bot if it must be instant.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: discord-photo
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          TOKEN: ${{ secrets.DISCORD_BOT_TOKEN }}
+          CHANNEL: ${{ secrets.DISCORD_CHANNEL_ID }}
+          USER_ID: ${{ secrets.DISCORD_USER_ID }} # optional: only this user's photos count
+        run: |
+          set -euo pipefail
+          [ -n "$TOKEN" ] && [ -n "$CHANNEL" ] || { echo "secrets not set, skipping"; exit 0; }
+          api() { curl -fsS -H "Authorization: Bot $TOKEN" -H 'User-Agent: DiscordBot (https://github.com, 1)' "$@"; }
+
+          m=$(api "https://discord.com/api/v10/channels/$CHANNEL/messages?limit=50" | jq -c --arg uid "$USER_ID" '
+            first(.[] | select($uid == "" or .author.id == $uid) | . as $m | .attachments[]
+              | select((.content_type // "") | test("^image/(png|jpeg|webp|gif)$"))
+              | {mid: $m.id, id, url, ext: (.content_type | sub("^image/"; "")), alt: ($m.content | @html)})')
+          [ -n "$m" ] || { echo "no image in the last 50 messages"; exit 0; }
+
+          file="photo-$(jq -r .id <<<"$m").$(jq -r .ext <<<"$m")"
+          if grep -qF "\"$file\"" index.html; then echo "already live"; exit 0; fi
+
+          old=$(grep -o '<img src="[^"]*"' index.html | cut -d'"' -f2 || true)
+          curl -fsS --max-filesize 25000000 -o "$file" "$(jq -r .url <<<"$m")"
+          grep -v '^<img' index.html > index.tmp || true
+          echo "<img src=\"$file\" alt=\"$(jq -r .alt <<<"$m")\">" >> index.tmp
+          mv index.tmp index.html
+
+          if [ -n "$old" ]; then git rm -q --ignore-unmatch -- "$old"; fi
+          git add -- "$file" index.html
+          git -c user.name=discord-photo -c user.email=actions@users.noreply.github.com commit -qm "Photo from Discord: $file"
+          git push -q
+          api -X PUT -d '' "https://discord.com/api/v10/channels/$CHANNEL/messages/$(jq -r .mid <<<"$m")/reactions/%E2%9C%85/@me" || true
